@@ -1,0 +1,275 @@
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns
+from scipy.spatial import distance
+import os
+
+# 设置中文显示
+plt.rcParams["font.sans-serif"] = ["SimHei", "WenQuanYi Micro Hei", "Heiti TC"]
+plt.rcParams["axes.unicode_minus"] = False  # 正确显示负号
+
+class CoordinateAnalyzer:
+    def __init__(self, csv_path="2.csv"):
+        """初始化分析器，加载CSV数据"""
+        self.csv_path = csv_path
+        self.data = None
+        self.pos_data = None
+        self.hid_groups = None
+        self.error_data = None
+        
+    def load_data(self):
+        """加载并预处理CSV数据"""
+        if not os.path.exists(self.csv_path):
+            raise FileNotFoundError(f"未找到数据文件: {self.csv_path}")
+            
+        # 读取CSV文件
+        self.data = pd.read_csv(self.csv_path)
+        
+        # 检查必要的列是否存在
+        required_columns = ["序号", "类型", "物理X坐标(mm)", "物理Y坐标(mm)", 
+                           "像素X坐标", "像素Y坐标", "零点偏移X", "零点偏移Y"]
+        missing_cols = [col for col in required_columns if col not in self.data.columns]
+        if missing_cols:
+            raise ValueError(f"数据文件缺少必要的列: {missing_cols}")
+            
+        # 分离POS和HID数据
+        self.pos_data = self.data[self.data["类型"] == "POS"].copy()
+        self.hid_data = self.data[self.data["类型"] == "HID"].copy()
+        
+        # 转换数据类型
+        numeric_cols = ["物理X坐标(mm)", "物理Y坐标(mm)", "像素X坐标", "像素Y坐标", 
+                       "零点偏移X", "零点偏移Y"]
+        for col in numeric_cols:
+            self.pos_data[col] = pd.to_numeric(self.pos_data[col], errors="coerce")
+            self.hid_data[col] = pd.to_numeric(self.hid_data[col], errors="coerce")
+            
+        # 按POS点分组HID数据（每个POS点后跟随的HID数据）
+        self._group_hid_by_pos()
+        
+        print(f"数据加载完成: {len(self.pos_data)}个POS点, {len(self.hid_data)}个HID点")
+        
+    def _group_hid_by_pos(self):
+        """将HID数据按对应的POS点分组"""
+        if self.pos_data.empty or self.hid_data.empty:
+            self.hid_groups = {}
+            return
+            
+        # 获取所有POS点的序号
+        pos_indices = self.pos_data["序号"].tolist()
+        pos_indices.append(float("inf"))  # 用于最后一组的判断
+        
+        # 创建HID分组
+        self.hid_groups = {}
+        current_pos_idx = 0
+        
+        for _, hid_row in self.hid_data.iterrows():
+            hid_idx = hid_row["序号"]
+            
+            # 找到当前HID点对应的POS点
+            while hid_idx >= pos_indices[current_pos_idx + 1]:
+                current_pos_idx += 1
+                if current_pos_idx >= len(pos_indices) - 1:
+                    break
+                    
+            if current_pos_idx < len(pos_indices) - 1:
+                pos_key = pos_indices[current_pos_idx]
+                if pos_key not in self.hid_groups:
+                    self.hid_groups[pos_key] = []
+                self.hid_groups[pos_key].append(hid_row)
+    
+    def calculate_errors(self):
+        """计算每个HID点相对于对应POS点的误差"""
+        if not self.hid_groups or self.pos_data.empty:
+            raise ValueError("请先加载数据并确保存在POS和HID数据")
+            
+        error_records = []
+        
+        for pos_idx, hid_rows in self.hid_groups.items():
+            # 获取对应的POS点数据
+            pos_row = self.pos_data[self.pos_data["序号"] == pos_idx].iloc[0]
+            
+            # POS点的像素坐标
+            pos_pixel_x = pos_row["像素X坐标"]
+            pos_pixel_y = pos_row["像素Y坐标"]
+            
+            # 计算每个HID点的误差
+            for hid_row in hid_rows:
+                hid_pixel_x = hid_row["像素X坐标"]
+                hid_pixel_y = hid_row["像素Y坐标"]
+                
+                # 计算像素坐标误差
+                error_x = hid_pixel_x - pos_pixel_x
+                error_y = hid_pixel_y - pos_pixel_y
+                euclidean_error = distance.euclidean(
+                    (hid_pixel_x, hid_pixel_y), 
+                    (pos_pixel_x, pos_pixel_y)
+                )
+                
+                error_records.append({
+                    "pos_index": pos_idx,
+                    "hid_index": hid_row["序号"],
+                    "pos_pixel_x": pos_pixel_x,
+                    "pos_pixel_y": pos_pixel_y,
+                    "hid_pixel_x": hid_pixel_x,
+                    "hid_pixel_y": hid_pixel_y,
+                    "error_x": error_x,
+                    "error_y": error_y,
+                    "euclidean_error": euclidean_error
+                })
+        
+        self.error_data = pd.DataFrame(error_records)
+        return self.error_data
+    
+    def analyze_statistics(self):
+        """分析误差的统计特性"""
+        if self.error_data is None:
+            self.calculate_errors()
+            
+        if self.error_data.empty:
+            raise ValueError("没有可分析的误差数据")
+            
+        # 总体统计
+        overall_stats = {
+            "平均X误差": self.error_data["error_x"].mean(),
+            "平均Y误差": self.error_data["error_y"].mean(),
+            "平均欧式距离误差": self.error_data["euclidean_error"].mean(),
+            "X误差标准差": self.error_data["error_x"].std(),
+            "Y误差标准差": self.error_data["error_y"].std(),
+            "欧式距离误差标准差": self.error_data["euclidean_error"].std(),
+            "X误差方差": self.error_data["error_x"].var(),
+            "Y误差方差": self.error_data["error_y"].var(),
+            "欧式距离误差方差": self.error_data["euclidean_error"].var()
+        }
+        
+        # 按POS点统计
+        pos_stats = self.error_data.groupby("pos_index").agg({
+            "error_x": ["mean", "std", "var"],
+            "error_y": ["mean", "std", "var"],
+            "euclidean_error": ["mean", "std", "var"]
+        })
+        
+        return overall_stats, pos_stats
+    
+    def plot_error_heatmap(self, bins=30, figsize=(12, 10)):
+        """绘制误差分布热力图"""
+        if self.error_data is None:
+            self.calculate_errors()
+            
+        if self.error_data.empty:
+            raise ValueError("没有可绘制的误差数据")
+            
+        plt.figure(figsize=figsize)
+        
+        # 创建2D直方图
+        heatmap, xedges, yedges = np.histogram2d(
+            self.error_data["pos_pixel_x"], 
+            self.error_data["pos_pixel_y"],
+            bins=bins,
+            weights=self.error_data["euclidean_error"]
+        )
+        
+        # 计算每个网格的平均误差
+        count, _, _ = np.histogram2d(
+            self.error_data["pos_pixel_x"], 
+            self.error_data["pos_pixel_y"],
+            bins=bins
+        )
+        heatmap = np.divide(heatmap, count, out=np.zeros_like(heatmap), where=count != 0)
+        
+        # 绘制热力图
+        extent = [xedges[0], xedges[-1], yedges[0], yedges[-1]]
+        im = plt.imshow(heatmap.T, extent=extent, origin="lower", cmap="jet", interpolation="bilinear")
+        
+        plt.colorbar(im, label="平均欧式距离误差 (像素)")
+        plt.xlabel("POS点X像素坐标")
+        plt.ylabel("POS点Y像素坐标")
+        plt.title("各位置HID相对POS的误差热力图")
+        plt.grid(True, alpha=0.3)
+        
+        return plt.gcf()
+    
+    def plot_error_distribution(self, figsize=(15, 5)):
+        """绘制误差分布直方图"""
+        if self.error_data is None:
+            self.calculate_errors()
+            
+        if self.error_data.empty:
+            raise ValueError("没有可绘制的误差数据")
+            
+        fig, axes = plt.subplots(1, 3, figsize=figsize)
+        
+        # X误差分布
+        sns.histplot(self.error_data["error_x"], ax=axes[0], kde=True)
+        axes[0].axvline(x=0, color="r", linestyle="--")
+        axes[0].set_title(f"X误差分布 (σ={self.error_data['error_x'].std():.2f})")
+        axes[0].set_xlabel("误差 (像素)")
+        
+        # Y误差分布
+        sns.histplot(self.error_data["error_y"], ax=axes[1], kde=True)
+        axes[1].axvline(x=0, color="r", linestyle="--")
+        axes[1].set_title(f"Y误差分布 (σ={self.error_data['error_y'].std():.2f})")
+        axes[1].set_xlabel("误差 (像素)")
+        
+        # 欧式距离误差分布
+        sns.histplot(self.error_data["euclidean_error"], ax=axes[2], kde=True, color="green")
+        axes[2].set_title(f"欧式距离误差分布 (σ={self.error_data['euclidean_error'].std():.2f})")
+        axes[2].set_xlabel("误差 (像素)")
+        
+        plt.tight_layout()
+        return fig
+    
+    def save_results(self, output_dir="analysis_results"):
+        """保存分析结果和图表"""
+        if not os.path.exists(output_dir):
+            os.makedirs(output_dir)
+            
+        # 保存误差数据
+        if self.error_data is not None:
+            self.error_data.to_csv(os.path.join(output_dir, "error_analysis.csv"), index=False)
+            
+        # 保存统计结果
+        overall_stats, pos_stats = self.analyze_statistics()
+        with open(os.path.join(output_dir, "statistics.txt"), "w", encoding="utf-8") as f:
+            f.write("总体误差统计:\n")
+            for key, value in overall_stats.items():
+                f.write(f"  {key}: {value:.4f}\n")
+                
+            f.write("\n各POS点误差统计:\n")
+            f.write(str(pos_stats))
+            
+        # 保存热力图
+        heatmap_fig = self.plot_error_heatmap()
+        heatmap_fig.savefig(os.path.join(output_dir, "error_heatmap.png"), dpi=300, bbox_inches="tight")
+        
+        # 保存误差分布图
+        dist_fig = self.plot_error_distribution()
+        dist_fig.savefig(os.path.join(output_dir, "error_distributions.png"), dpi=300, bbox_inches="tight")
+        
+        plt.close('all')
+        print(f"分析结果已保存至 {output_dir} 目录")
+
+if __name__ == "__main__":
+    try:
+        # 创建分析器实例
+        analyzer = CoordinateAnalyzer("2.csv")
+        
+        # 加载数据
+        analyzer.load_data()
+        
+        # 计算误差
+        analyzer.calculate_errors()
+        
+        # 分析统计特性
+        overall_stats, pos_stats = analyzer.analyze_statistics()
+        
+        # 打印总体统计结果
+        print("\n===== 总体误差统计结果 =====")
+        for key, value in overall_stats.items():
+            print(f"{key}: {value:.4f}")
+        
+        # 绘制并保存结果
+        analyzer.save_results()
+        
+    except Exception as e:
+        print(f"分析过程出错: {str(e)}")

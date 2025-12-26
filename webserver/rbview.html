@@ -1,0 +1,880 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Point Cloud Visualization</title>
+
+  <!-- 引入 Three.js 本地脚本 -->
+  <script src="./three.js"></script>
+
+  <style>
+    /* 页面基础设置，去除默认边距并让容器填满视口 */
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+    }
+
+    /* 主容器：改为相对定位，给子元素做绝对定位留空间 */
+    .main-container {
+      position: relative;
+      width: 100%;
+      height: 100vh;
+      overflow: hidden;
+    }
+
+    /* Three.js 场景容器：占满整个区域 */
+    #canvasContainer {
+      width: 100%;
+      height: 100%;
+      position: relative;
+      background-color: #000020;
+    }
+
+    /* 用于显示选框的辅助 DOM */
+    .selectBox {
+      border: 2px dotted #1D61E5;
+      background-color: #66666633;
+      position: fixed; 
+      pointer-events: none;
+      display: none;
+    }
+
+    /****************************************
+     * 右侧整体面板（含表格+按钮），通过 transform 实现隐藏/展开
+     ****************************************/
+    #tablePanel {
+      position: absolute;
+      top: 0;
+      right: 0;
+      width: 40%;                 /* 调整这儿可以改变面板宽度 */
+      height: 100%;
+      transform: translateX(100%); 
+      transition: transform 0.3s ease-in-out;
+      z-index: 10;
+    }
+    /* 面板展开时 */
+    #tablePanel.show {
+      transform: translateX(0);
+    }
+
+    /* 表格容器（真正放表格的地方），占满父容器 */
+    #table-container {
+      width: 100%;
+      height: 100%;
+      background-color: #ffffff;
+      border-left: 1px solid #ccc;
+      overflow-y: auto;
+    }
+
+    /* 小三角按钮，默认 “◀” */
+    #table-toggle-button {
+      position: absolute;
+      top: 10px;
+      left: -30px;          /* 让它“跑”到面板左外侧一些 */
+      width: 25px;
+      height: 25px;
+      background-color: #ffffff;
+      border: 1px solid #ccc;
+      text-align: center;
+      line-height: 25px;
+      font-weight: bold;
+      cursor: pointer;
+      user-select: none;    /* 避免选中文字 */
+    }
+
+    /* 表格样式 */
+    table {
+      border-collapse: collapse;
+      table-layout: fixed;
+      width: 100%;
+    }
+
+    th, td {
+      border: 1px solid black;
+      padding: 8px;
+      text-align: left;
+      width: 20%;
+      word-wrap: break-word;
+    }
+
+    th {
+      background-color: #f2f2f2;
+    }
+
+    /* 按钮区域（左上角） */
+    .button-bar {
+      position: absolute;
+      top: 10px;
+      left: 10px;
+      z-index: 10; /* 确保按钮位于点云之上 */
+    }
+    .button-bar button {
+      margin-right: 5px;
+      margin-bottom: 5px;
+    }
+  </style>
+</head>
+
+<body>
+  <!-- 主容器，里面放一个全屏的canvasContainer和一个隐藏的右侧面板 -->
+  <div class="main-container">
+    <!-- Three.js 点云及按钮区域 -->
+    <div id="canvasContainer" oncontextmenu="onContainerMenu(event)">
+      <!-- 操作按钮区域：固定在左上角 -->
+      <div class="button-bar">
+        <button onclick="resetDrag()">Reset Drag</button>
+        <button onclick="resetRotate()">Reset Rotate</button>
+        <button onclick="resetCamera()">Reset Camera</button>
+        <button onclick="toggleGrid()">Toggle Grid</button>
+        <button onclick="point_p()">+</button>
+        <button onclick="point_m()">-</button>
+        <button onclick="pause()">Pause</button>
+        <button onclick="play()">Play</button>
+      </div>
+    </div>
+
+    <!-- 右侧面板：包含表格容器 & 小三角按钮 -->
+    <div id="tablePanel">
+      <!-- 表格容器 -->
+      <div id="table-container"></div>
+      <!-- 小三角按钮（文本字符），默认 “◀” -->
+      <div id="table-toggle-button" onclick="toggleTable()">◀</div>
+    </div>
+  </div>
+
+  <script type="module">
+    /************************************************************
+     * 全局变量、常量定义
+     ************************************************************/
+    let socket               = new WebSocket("ws://192.168.198.1:8088");
+    let scene, camera, renderer;
+    let selectionBox, selectionHelper;
+    let canvasContainer;
+    
+    let spriteSize           = 2;          // 点的像素大小
+    let lastPointCloud       = null;       // 存储上一帧点云
+    let paused               = false;      // 控制数据接收暂停/继续
+    let rbFrame              = null;       // 存放当前帧数据
+    
+    // 用于控制相机交互
+    let scale_factor         = 1.0;
+    let cameraDistance       = 10.0;
+    let cameraRotationX      = 0.0;
+    let cameraRotationY      = 0.0;
+
+    // 记录相机初始 X 位置，用于展开/收起时简单回退
+    let originalCameraPosX   = 0;    
+
+    // 网格相关
+    let grid_divisions       = 100;
+    let grid_size            = 100;
+
+    /************************************************************
+     * 基础类定义
+     ************************************************************/
+    class RBFrame {
+      constructor(frame_id, point_num, angle_begin, angle_end, timestamp_base) {
+        this.frame_id      = frame_id;
+        this.point_num     = point_num;
+        this.angle_begin   = angle_begin;
+        this.angle_end     = angle_end;
+        this.timestamp_base= timestamp_base;
+        this.points        = [];
+      }
+    }
+
+    class RBPoint {
+      constructor(id, azimuth, distance, rssi, x, y, z, timestamp) {
+        this.id        = id;
+        this.azimuth   = azimuth;
+        this.distance  = distance;
+        this.rssi      = rssi;
+        this.x         = x;
+        this.y         = y;
+        this.z         = z;
+        this.timestamp = timestamp;
+        this.selected  = false;
+      }
+    }
+
+    class SelectionHelper {
+      constructor(renderer, cssClassName) {
+        this.renderer  = renderer;
+        this.element   = document.createElement('div');
+        this.isDown    = false;
+        this.enabled   = true;
+
+        this.element.classList.add(cssClassName);
+
+        this.startPoint      = new THREE.Vector2();
+        this.pointTopLeft    = new THREE.Vector2();
+        this.pointBottomRight= new THREE.Vector2();
+
+        this.onPointerDown = this.handlePointerDown.bind(this);
+        this.onPointerMove = this.handlePointerMove.bind(this);
+        this.onPointerUp   = this.handlePointerUp.bind(this);
+
+        this.renderer.domElement.addEventListener('pointerdown', this.onPointerDown);
+        this.renderer.domElement.addEventListener('pointermove', this.onPointerMove);
+        this.renderer.domElement.addEventListener('pointerup',   this.onPointerUp);
+      }
+
+      dispose() {
+        this.renderer.domElement.removeEventListener('pointerdown', this.onPointerDown);
+        this.renderer.domElement.removeEventListener('pointermove', this.onPointerMove);
+        this.renderer.domElement.removeEventListener('pointerup',   this.onPointerUp);
+      }
+
+      handlePointerDown(event) {
+        if (!this.enabled) return;
+        if (event.button === 2) {
+          this.isDown = true;
+          this.onSelectStart(event);
+        }
+      }
+
+      handlePointerMove(event) {
+        if (!this.enabled) return;
+        if (this.isDown) {
+          this.onSelectMove(event);
+        }
+      }
+
+      handlePointerUp(event) {
+        if (!this.enabled) return;
+        if (event.button === 2) {
+          this.isDown = false;
+          this.onSelectOver();
+        }
+      }
+
+      onSelectStart(event) {
+        this.element.style.display = 'none';
+        this.renderer.domElement.parentElement.appendChild(this.element);
+
+        this.element.style.left   = event.clientX + 'px';
+        this.element.style.top    = event.clientY + 'px';
+        this.element.style.width  = '0px';
+        this.element.style.height = '0px';
+
+        this.startPoint.x = event.clientX;
+        this.startPoint.y = event.clientY;
+      }
+
+      onSelectMove(event) {
+        this.element.style.display = 'block';
+
+        this.pointBottomRight.x = Math.max(this.startPoint.x, event.clientX);
+        this.pointBottomRight.y = Math.max(this.startPoint.y, event.clientY);
+        this.pointTopLeft.x    = Math.min(this.startPoint.x, event.clientX);
+        this.pointTopLeft.y    = Math.min(this.startPoint.y, event.clientY);
+
+        this.element.style.left   = this.pointTopLeft.x + 'px';
+        this.element.style.top    = this.pointTopLeft.y + 'px';
+        this.element.style.width  = (this.pointBottomRight.x - this.pointTopLeft.x) + 'px';
+        this.element.style.height = (this.pointBottomRight.y - this.pointTopLeft.y) + 'px';
+      }
+
+      onSelectOver() {
+        if (this.element.parentElement) {
+          this.element.parentElement.removeChild(this.element);
+        }
+      }
+    }
+
+    const _frustum = new THREE.Frustum();
+    const _tmpPoint= new THREE.Vector3();
+
+    const _vecNear        = new THREE.Vector3();
+    const _vecTopLeft     = new THREE.Vector3();
+    const _vecTopRight    = new THREE.Vector3();
+    const _vecDownRight   = new THREE.Vector3();
+    const _vecDownLeft    = new THREE.Vector3();
+
+    const _vecFarTopLeft  = new THREE.Vector3();
+    const _vecFarTopRight = new THREE.Vector3();
+    const _vecFarDownRight= new THREE.Vector3();
+    const _vecFarDownLeft = new THREE.Vector3();
+
+    const _vectemp1 = new THREE.Vector3();
+    const _vectemp2 = new THREE.Vector3();
+    const _vectemp3 = new THREE.Vector3();
+
+    class SelectionBox {
+      constructor(camera, scene, deep = Number.MAX_VALUE) {
+        this.camera  = camera;
+        this.scene   = scene;
+        this.deep    = deep;
+        this.startPoint= new THREE.Vector3();
+        this.endPoint  = new THREE.Vector3();
+      }
+
+      select(startPoint, endPoint) {
+        this.startPoint.copy(startPoint || this.startPoint);
+        this.endPoint.copy(endPoint || this.endPoint);
+        this.updateFrustum(this.startPoint, this.endPoint);
+      }
+
+      updateFrustum(startPoint, endPoint) {
+        if (startPoint.x === endPoint.x) {
+          endPoint.x += Number.EPSILON;
+        }
+        if (startPoint.y === endPoint.y) {
+          endPoint.y += Number.EPSILON;
+        }
+
+        this.camera.updateProjectionMatrix();
+        this.camera.updateMatrixWorld();
+
+        if (this.camera.isPerspectiveCamera) {
+          let sx = Math.min(startPoint.x, endPoint.x);
+          let ex = Math.max(startPoint.x, endPoint.x);
+          let sy = Math.max(startPoint.y, endPoint.y);
+          let ey = Math.min(startPoint.y, endPoint.y);
+
+          _vecNear.setFromMatrixPosition(this.camera.matrixWorld);
+          _vecTopLeft.set(sx, sy, 0).unproject(this.camera);
+          _vecTopRight.set(ex, sy, 0).unproject(this.camera);
+          _vecDownRight.set(ex, ey, 0).unproject(this.camera);
+          _vecDownLeft.set(sx, ey, 0).unproject(this.camera);
+
+          _vectemp1.copy(_vecTopLeft).sub(_vecNear).normalize().multiplyScalar(this.deep).add(_vecNear);
+          _vectemp2.copy(_vecTopRight).sub(_vecNear).normalize().multiplyScalar(this.deep).add(_vecNear);
+          _vectemp3.copy(_vecDownRight).sub(_vecNear).normalize().multiplyScalar(this.deep).add(_vecNear);
+
+          const planes = _frustum.planes;
+          planes[0].setFromCoplanarPoints(_vecNear, _vecTopLeft,  _vecTopRight);
+          planes[1].setFromCoplanarPoints(_vecNear, _vecTopRight, _vecDownRight);
+          planes[2].setFromCoplanarPoints(_vecDownRight, _vecDownLeft, _vecNear);
+          planes[3].setFromCoplanarPoints(_vecDownLeft,  _vecTopLeft,  _vecNear);
+          planes[4].setFromCoplanarPoints(_vecTopRight,  _vecDownRight, _vecDownLeft);
+          planes[5].setFromCoplanarPoints(_vectemp3,     _vectemp2,     _vectemp1);
+          planes[5].normal.multiplyScalar(-1);
+
+        } else if (this.camera.isOrthographicCamera) {
+          let left   = Math.min(startPoint.x, endPoint.x);
+          let top    = Math.max(startPoint.y, endPoint.y);
+          let right  = Math.max(startPoint.x, endPoint.x);
+          let bottom = Math.min(startPoint.y, endPoint.y);
+
+          _vecTopLeft.set(left,  top,    -1).unproject(this.camera);
+          _vecTopRight.set(right, top,   -1).unproject(this.camera);
+          _vecDownRight.set(right,bottom,-1).unproject(this.camera);
+          _vecDownLeft.set(left, bottom, -1).unproject(this.camera);
+
+          _vecFarTopLeft.set(left,   top,    1).unproject(this.camera);
+          _vecFarTopRight.set(right, top,    1).unproject(this.camera);
+          _vecFarDownRight.set(right,bottom, 1).unproject(this.camera);
+          _vecFarDownLeft.set(left,  bottom, 1).unproject(this.camera);
+
+          const planes = _frustum.planes;
+          planes[0].setFromCoplanarPoints(_vecTopLeft,  _vecFarTopLeft,   _vecFarTopRight);
+          planes[1].setFromCoplanarPoints(_vecTopRight, _vecFarTopRight,  _vecFarDownRight);
+          planes[2].setFromCoplanarPoints(_vecFarDownRight, _vecFarDownLeft, _vecDownLeft);
+          planes[3].setFromCoplanarPoints(_vecFarDownLeft,  _vecFarTopLeft,  _vecTopLeft);
+          planes[4].setFromCoplanarPoints(_vecTopRight,     _vecDownRight,   _vecDownLeft);
+          planes[5].setFromCoplanarPoints(_vecFarDownRight, _vecFarTopRight, _vecFarTopLeft);
+          planes[5].normal.multiplyScalar(-1);
+
+        } else {
+          console.error('THREE.SelectionBox: Unsupported camera type.');
+        }
+      }
+
+      searchChildInFrustum(rbFrame) {
+        for (let i = 0; i < rbFrame.point_num; i++) {
+          let p = rbFrame.points[i];
+          _tmpPoint.set(p.x, p.y, p.z);
+
+          if (_frustum.containsPoint(_tmpPoint) && p.distance !== 0) {
+            p.selected = true;
+          } else {
+            p.selected = false;
+          }
+        }
+      }
+    }
+
+    /************************************************************
+     * WebSocket 逻辑 & 数据接收
+     ************************************************************/
+    function wheel(t) {
+      t = Math.max(0, Math.min(1, t));
+      let r, g, b;
+      if (t < 0.5) {
+          r = 2 * t;
+          g = 1;
+      } else {
+          r = 1;
+          g = 2 * (1 - t);
+      }
+      b = 0;
+      return [r, g, b];
+    }
+
+    socket.onopen = function () {
+      console.log("WebSocket connection established");
+    };
+
+    socket.onmessage = function (event) {
+      let reader = new FileReader();
+      reader.onload = function (e) {
+        let arrayBuffer = e.target.result;
+        let byteArray   = new Uint8Array(arrayBuffer);
+
+        let headerSize    = 12; 
+        let headerBytes   = byteArray.subarray(0, headerSize);
+        let frame_id      = (headerBytes[1] << 8) | headerBytes[0];
+        let point_num     = (headerBytes[3] << 8) | headerBytes[2];
+        let angle_begin   = (headerBytes[5] << 8) | headerBytes[4];
+        let angle_end     = (headerBytes[7] << 8) | headerBytes[6];
+        let timestamp_base= (headerBytes[11] << 24) |
+                            (headerBytes[10] << 16) |
+                            (headerBytes[9]  << 8)  |
+                             headerBytes[8];
+
+        if (!paused) {
+          rbFrame = new RBFrame(frame_id, point_num, angle_begin, angle_end, timestamp_base);
+
+          let contentBytes = byteArray.subarray(headerSize, headerSize + rbFrame.point_num * 4);
+          if (!scene) {
+            console.log("Initializing Three.js scene");
+            initThreeJS();
+          }
+
+          /************************************************************
+           * 解析点云数据并生成 RBPoint（强制使用 300° 扫描范围 + 旋转90°）
+           ************************************************************/
+
+          // ====== 强制使用 300°（30000 in 0.01° units）======
+          const FIXED_ANGLE_SPAN = 30000;  // 300° = 30000 * 0.01°
+
+          // 真实点数
+          let N = rbFrame.point_num;
+
+          // 遍历点
+          for (let i = 0; i < N; i++) {
+            let offset = i * 4;
+
+            // ====== ① 固定用 0–300° 均匀插值 ======
+            // 0.01° 单位
+            let az_01deg;
+            if (N <= 1) {
+              az_01deg = 0;
+            } else {
+              az_01deg = FIXED_ANGLE_SPAN * (i / (N - 1));
+            }
+
+            // ====== ② 距离与强度 ======
+            let dist_raw = (contentBytes[offset + 1] << 8) | contentBytes[offset + 0];
+            let rssi_raw = (contentBytes[offset + 3] << 8) | contentBytes[offset + 2];
+
+            let dist = dist_raw / 1000.0;  // 米
+
+            // ====== ③ 0.01° 转弧度 ======
+            let azimuthRad = az_01deg * (Math.PI / 18000.0);
+
+            // ====== ④ 整体逆时针旋转 90° ======
+            let phi = azimuthRad + 2.04 * Math.PI / 3.0;
+
+            // ====== ⑤ 极坐标 -> 笛卡尔 ======
+            let x = dist * Math.cos(phi);
+            let y = dist * Math.sin(phi);
+            let z = 0;
+
+            let rbPoint = new RBPoint(
+              i,
+              az_01deg,
+              dist,
+              rssi_raw,
+              x,
+              y,
+              z,
+              0
+            );
+
+            rbFrame.points.push(rbPoint);
+          }
+
+
+        }
+
+        selectionBox.searchChildInFrustum(rbFrame);
+        updateTable(rbFrame);
+
+        let pointCloud = generatePointCloud(rbFrame);
+        if (lastPointCloud) {
+          scene.remove(lastPointCloud);
+          lastPointCloud.material.dispose();
+          lastPointCloud.geometry.dispose();
+          lastPointCloud = null;
+        }
+        lastPointCloud = pointCloud;
+        scene.add(pointCloud);
+
+        renderer.render(scene, camera);
+      };
+      reader.readAsArrayBuffer(event.data);
+    };
+
+    function generatePointCloud(rbFrame) {
+      let pointCloudData = new Float32Array(rbFrame.point_num * 3);
+      let colors         = new Float32Array(rbFrame.point_num * 3);
+
+      for (let i = 0; i < rbFrame.point_num; i++) {
+        let p = rbFrame.points[i];
+        let color;
+        if (p.selected) {
+          color = [1.0, 1.0, 1.0];
+        } else {
+          color = wheel(p.rssi / 255.0);
+        }
+
+        colors[i * 3]     = color[0];
+        colors[i * 3 + 1] = color[1];
+        colors[i * 3 + 2] = color[2];
+
+        pointCloudData[i * 3]     = p.x;
+        pointCloudData[i * 3 + 1] = p.y;
+        pointCloudData[i * 3 + 2] = p.z;
+      }
+
+      let geometry = new THREE.BufferGeometry();
+      geometry.setAttribute("position", new THREE.BufferAttribute(pointCloudData, 3));
+      geometry.setAttribute("color",    new THREE.BufferAttribute(colors, 3));
+
+      let material = new THREE.PointsMaterial({
+        size: spriteSize,
+        sizeAttenuation: false,
+        vertexColors: true
+      });
+
+      let pointCloud = new THREE.Points(geometry, material);
+      pointCloud.name = "pointCloudObject";
+      return pointCloud;
+    }
+
+    function updateTable(rbFrame) {
+      let tableContainer = document.getElementById('table-container');
+      let table = document.createElement('table');
+
+      let headerRow = document.createElement('tr');
+      let headers = ['ID', 'Azimuth', 'Distance', 'RSSI', 'X', 'Y', 'Z', 'Timestamp'];
+      headers.forEach(headerText => {
+        let headerCell = document.createElement('th');
+        headerCell.textContent = headerText;
+        headerRow.appendChild(headerCell);
+      });
+      table.appendChild(headerRow);
+
+      rbFrame.points.forEach(p => {
+        if (p.selected) {
+          let dataRow = document.createElement('tr');
+          let dataCells = [
+            p.id, 
+            p.azimuth, 
+            p.distance, 
+            p.rssi, 
+            p.x, 
+            p.y, 
+            p.z, 
+            p.timestamp
+          ];
+
+          dataCells.forEach(cellData => {
+            let td = document.createElement('td');
+            if (cellData === p.id || cellData === p.azimuth || cellData === p.timestamp) {
+              td.textContent = cellData;
+            } else if (typeof cellData === 'number' && !Number.isInteger(cellData)) {
+              td.textContent = cellData.toFixed(3);
+            } else {
+              td.textContent = cellData;
+            }
+            dataRow.appendChild(td);
+          });
+          table.appendChild(dataRow);
+        }
+      });
+
+      tableContainer.innerHTML = '';
+      tableContainer.appendChild(table);
+    }
+
+    /************************************************************
+     * Three.js 初始化 & 相机交互
+     ************************************************************/
+    function initThreeJS() {
+      scene = new THREE.Scene();
+      scene.background = new THREE.Color(0x000020);
+
+      canvasContainer = document.getElementById("canvasContainer");
+      const containerWidth  = canvasContainer.clientWidth;
+      const containerHeight = canvasContainer.clientHeight;
+
+      camera = new THREE.PerspectiveCamera(
+        75,
+        containerWidth / containerHeight,
+        0.1,
+        1000
+      );
+      camera.position.z = 10;
+
+      // 记录最初的 camera.position.x
+      originalCameraPosX = camera.position.x;
+
+      renderer = new THREE.WebGLRenderer();
+      renderer.setSize(containerWidth, containerHeight);
+      canvasContainer.appendChild(renderer.domElement);
+
+      // 监听浏览器大小变化
+      window.addEventListener("resize", onWindowResize);
+
+      toggleGrid();
+
+      selectionBox    = new SelectionBox(camera, scene);
+      selectionHelper = new SelectionHelper(renderer, 'selectBox');
+      selectionBox.select();
+
+      bindMouseEvents();
+      animate();
+    }
+
+    function onWindowResize() {
+      if (!canvasContainer) return;
+      const width  = canvasContainer.clientWidth;
+      const height = canvasContainer.clientHeight;
+
+      camera.aspect = width / height;
+      camera.updateProjectionMatrix();
+
+      renderer.setSize(width, height);
+    }
+
+    function animate() {
+      requestAnimationFrame(animate);
+      renderer.render(scene, camera);
+    }
+
+    function bindMouseEvents() {
+      renderer.domElement.addEventListener("mousewheel",     onMouseWheel, false);
+      renderer.domElement.addEventListener("DOMMouseScroll", onMouseWheel, false);
+
+      renderer.domElement.addEventListener("mousemove", onMouseMove, false);
+      renderer.domElement.addEventListener("mousedown", onMouseDown, false);
+      renderer.domElement.addEventListener("mouseup",   onMouseUp,   false);
+    }
+
+    function onMouseWheel(event) {
+      event.preventDefault();
+      let delta = 0;
+      if (event.wheelDelta) {
+        delta = -event.wheelDelta / 40;
+      } else if (event.detail) {
+        delta = event.detail / 3;
+      }
+      scale_factor += delta;
+      cameraDistance *= Math.pow(2, delta / 4);
+
+      camera.position.x *= Math.pow(2, delta / 4);
+      camera.position.y *= Math.pow(2, delta / 4);
+      camera.position.z *= Math.pow(2, delta / 4);
+    }
+
+    let isLeftMouseButtonPressed   = false;
+    let isCenterMouseButtonPressed = false;
+    let isRightMouseButtonPressed  = false;
+    let mouseX = 0, mouseY = 0;
+
+    function onMouseDown(event) {
+      event.preventDefault();
+      let x_corr = (event.offsetX / renderer.domElement.clientWidth)  * 2 - 1;
+      let y_corr = -(event.offsetY / renderer.domElement.clientHeight)* 2 + 1;
+
+      switch (event.button) {
+        case 0:
+          isLeftMouseButtonPressed = true;
+          mouseX = event.clientX;
+          mouseY = event.clientY;
+          break;
+        case 1:
+          isCenterMouseButtonPressed = true;
+          mouseX = event.clientX;
+          mouseY = event.clientY;
+          break;
+        case 2:
+          isRightMouseButtonPressed = true;
+          selectionBox.startPoint.set(x_corr, y_corr, 0.0);
+          break;
+      }
+    }
+
+    function onMouseUp(event) {
+      event.preventDefault();
+      let x_corr = (event.offsetX / renderer.domElement.clientWidth)  * 2 - 1;
+      let y_corr = -(event.offsetY / renderer.domElement.clientHeight)* 2 + 1;
+
+      switch (event.button) {
+        case 0:
+          isLeftMouseButtonPressed = false;
+          break;
+        case 1:
+          isCenterMouseButtonPressed = false;
+          break;
+        case 2:
+          isRightMouseButtonPressed = false;
+          selectionBox.endPoint.set(x_corr, y_corr, 0.0);
+          selectionBox.select();
+          break;
+      }
+    }
+
+    function onMouseMove(event) {
+      event.preventDefault();
+
+      if (isLeftMouseButtonPressed) {
+        let deltaX = event.clientX - mouseX;
+        let deltaY = event.clientY - mouseY;
+
+        cameraRotationY += -event.movementX * 0.01;
+        cameraRotationX +=  event.movementY * 0.01;
+
+        cameraRotationX = Math.max(-Math.PI/2, Math.min(Math.PI/2, cameraRotationX));
+
+        let positionX = cameraDistance * Math.sin(cameraRotationY) * Math.cos(cameraRotationX);
+        let positionY = cameraDistance * Math.sin(cameraRotationX);
+        let positionZ = cameraDistance * Math.cos(cameraRotationY) * Math.cos(cameraRotationX);
+
+        camera.position.set(positionX, positionY, positionZ);
+        camera.lookAt(scene.position);
+
+        mouseX = event.clientX;
+        mouseY = event.clientY;
+      } 
+      else if (isCenterMouseButtonPressed) {
+        let deltaX = event.clientX - mouseX;
+        let deltaY = event.clientY - mouseY;
+
+        let sf = Math.pow(2, scale_factor / 4);
+        let movementSpeed = 0.02 * sf;
+
+        let translationX = -deltaX * movementSpeed;
+        let translationY =  deltaY * movementSpeed;
+        let translationZ = 0;
+
+        let translation = new THREE.Vector3(translationX, translationY, translationZ);
+        let quaternion  = new THREE.Quaternion().setFromRotationMatrix(camera.matrixWorld);
+        translation.applyQuaternion(quaternion);
+
+        camera.position.add(translation);
+
+        mouseX = event.clientX;
+        mouseY = event.clientY;
+      }
+    }
+
+    /************************************************************
+     * 其它辅助函数 (按钮触发)
+     ************************************************************/
+    function resetDrag() {
+      // 按需自行实现
+    }
+
+    function resetRotate() {
+      // 按需自行实现
+    }
+
+    function resetCamera() {
+      camera.position.set(0, 0, 10);
+      camera.rotation.set(0, 0, 0);
+      scale_factor    = 1.0;
+      cameraDistance  = 10.0;
+      cameraRotationX = 0.0;
+      cameraRotationY = 0.0;
+      // 若担心与“左移”冲突，可再同步 originalCameraPosX
+      originalCameraPosX = camera.position.x;
+    }
+
+    function toggleGrid() {
+      let gridHelper = scene.getObjectByName("gridHelper");
+      let circularGridHelper = scene.getObjectByName("circularGridHelper");
+      
+      if (gridHelper) {
+        scene.remove(gridHelper);
+      }
+      if (circularGridHelper) {
+        scene.remove(circularGridHelper);
+      }
+
+      if (!gridHelper && !circularGridHelper) {
+        let gh = new THREE.GridHelper(grid_size, grid_divisions, 0x404040, 0x202020);
+        gh.rotation.x = Math.PI / 2;
+        gh.name = "gridHelper";
+        scene.add(gh);
+
+        let cgh = new THREE.PolarGridHelper(grid_size / 2, 8, grid_divisions / 2, 256, 0x202020, 0x202020);
+        cgh.rotation.x = Math.PI / 2;
+        cgh.name = "circularGridHelper";
+        scene.add(cgh);
+      }
+    }
+
+    function onContainerMenu(event) {
+      event.preventDefault();
+    }
+
+    function point_p() {
+      spriteSize++;
+    }
+
+    function point_m() {
+      if (spriteSize > 0) {
+        spriteSize--;
+      }
+    }
+
+    function pause() {
+      paused = true;
+    }
+
+    function play() {
+      paused = false;
+    }
+
+    /* 点击小三角按钮，拉出/收回右侧表格容器
+       - 未显示时小三角为 "◀"，已显示时为 "▶"
+       - 同时对相机做一个简单“左移/复位”：2 个单位
+         你可以改小/改大，或做更复杂的计算来完美居中
+    */
+    let tableOpen = false;
+    function toggleTable() {
+      const tablePanel = document.getElementById("tablePanel");
+      const toggleButton = document.getElementById("table-toggle-button");
+      tablePanel.classList.toggle("show");
+
+      tableOpen = !tableOpen;
+      if (tableOpen) {
+        // 表格展开: 将相机向左移动 2
+        camera.position.x = originalCameraPosX + 4;
+        toggleButton.textContent = "▶";
+      } else {
+        // 收起表格: 将相机恢复原位
+        camera.position.x = originalCameraPosX;
+        toggleButton.textContent = "◀";
+      }
+    }
+
+    /* 挂载到 window，便于在 HTML button 中调用 */
+    window.resetDrag       = resetDrag;
+    window.resetRotate     = resetRotate;
+    window.resetCamera     = resetCamera;
+    window.toggleGrid      = toggleGrid;
+    window.onContainerMenu = onContainerMenu;
+    window.point_p         = point_p;
+    window.point_m         = point_m;
+    window.pause           = pause;
+    window.play            = play;
+    window.toggleTable     = toggleTable;
+  </script>
+</body>
+</html>
